@@ -1,0 +1,94 @@
+# iOS lanes used by codemagic.yaml (ios-release). Codemagic does the signing and
+# the build; these lanes only talk to App Store Connect.
+#
+#   bundle exec fastlane ios next_build_number   # writes ios/next_build_number.txt
+#   bundle exec fastlane ios upload_testflight   # uploads build/ios/ipa/*.ipa
+#
+# Auth is an App Store Connect API key (no Apple ID password, no 2FA prompts):
+#   APP_STORE_CONNECT_KEY_IDENTIFIER, APP_STORE_CONNECT_ISSUER_ID,
+#   APP_STORE_CONNECT_PRIVATE_KEY (contents of the .p8 file)
+
+default_platform(:ios)
+
+REPO_ROOT = File.expand_path("../..", __dir__)
+RELEASE_NOTES = File.join(REPO_ROOT, "release_notes", "en-US.txt")
+
+platform :ios do
+  private_lane :asc_api_key do
+    %w[APP_STORE_CONNECT_KEY_IDENTIFIER APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_PRIVATE_KEY].each do |name|
+      UI.user_error!("#{name} is not set (Codemagic env group: app_store).") if ENV[name].to_s.strip.empty?
+    end
+
+    app_store_connect_api_key(
+      key_id:      ENV["APP_STORE_CONNECT_KEY_IDENTIFIER"].strip,
+      issuer_id:   ENV["APP_STORE_CONNECT_ISSUER_ID"].strip,
+      key_content: ENV["APP_STORE_CONNECT_PRIVATE_KEY"],
+      duration:    1200,
+      in_house:    false
+    )
+  end
+
+  desc "Pick the next build number App Store Connect will accept and save it"
+  lane :next_build_number do
+    api_key = asc_api_key
+    bundle_id = CredentialsManager::AppfileConfig.try_fetch_value(:app_identifier)
+    version_name = ENV["VERSION_NAME"].to_s.strip
+    pubspec_floor = ENV["PUBSPEC_BUILD_NUMBER"].to_i
+
+    # Highest build uploaded for ANY version. A build number reused under a
+    # different version is still rejected for some setups, and "+1 on the
+    # latest" is the rule that never surprises.
+    latest = latest_testflight_build_number(
+      api_key: api_key,
+      app_identifier: bundle_id,
+      initial_build_number: 0
+    ).to_i
+
+    # A version name at or below the one already live is rejected by Apple
+    # ("the train is closed"), but only after the full build. Catch it here.
+    unless version_name.empty?
+      begin
+        app = Spaceship::ConnectAPI::App.find(bundle_id)
+        live = app && app.get_live_app_store_version
+        live_version = live && live.version_string
+        if live_version && Gem::Version.new(version_name) <= Gem::Version.new(live_version)
+          UI.user_error!(
+            "pubspec.yaml says #{version_name} but #{live_version} is already live on the App Store. " \
+            "Bump the version (scripts/bump_version.sh patch) and commit before releasing."
+          )
+        end
+        UI.message("Live on the App Store: #{live_version || '(none yet)'}")
+      rescue FastlaneCore::Interface::FastlaneError
+        raise
+      rescue => e
+        UI.important("Could not read the live App Store version (#{e.class}); skipping the version check.")
+      end
+    end
+
+    next_build = [latest + 1, pubspec_floor].max
+    UI.success("Next iOS build number: #{next_build} (latest uploaded #{latest}, pubspec floor #{pubspec_floor})")
+    File.write(File.join(REPO_ROOT, "ios", "next_build_number.txt"), next_build.to_s)
+  end
+
+  desc "Upload the IPA built by Codemagic to TestFlight"
+  lane :upload_testflight do
+    api_key = asc_api_key
+
+    ipa = Dir[File.join(REPO_ROOT, "build", "ios", "ipa", "*.ipa")].first
+    UI.user_error!("No IPA in build/ios/ipa/. Did `flutter build ipa` run?") if ipa.nil?
+    UI.message("Uploading #{File.basename(ipa)} (#{(File.size(ipa) / 1024.0 / 1024.0).round(1)} MB)")
+
+    notes = File.exist?(RELEASE_NOTES) ? File.read(RELEASE_NOTES).strip : ""
+
+    upload_to_testflight(
+      api_key: api_key,
+      ipa: ipa,
+      # "What to Test" can only be set once Apple has processed the build, so
+      # wait when there are notes to set. Without notes, return immediately and
+      # save Mac minutes.
+      changelog: notes.empty? ? nil : notes,
+      skip_waiting_for_build_processing: notes.empty?,
+      distribute_external: false
+    )
+  end
+end

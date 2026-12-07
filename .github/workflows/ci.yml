@@ -1,0 +1,62 @@
+name: CI
+
+# Checks only. Store uploads happen on Codemagic, started by hand:
+# this workflow has no signing secrets and never talks to a store.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flutter:
+    name: Flutter analyze + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.47.2 # same pin as codemagic.yaml
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
+
+  release-config:
+    name: Release config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Validate codemagic.yaml, identifiers, secrets, release notes
+        run: python scripts/check_release_config.py
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - name: Ruby syntax of Fastfiles and Appfiles
+        run: ruby -c ios/fastlane/Fastfile android/fastlane/Fastfile ios/fastlane/Appfile android/fastlane/Appfile
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+      - name: bump_version.sh behaves
+        run: |
+          printf 'name: t\nversion: 1.4.2+17\n' > /tmp/pubspec.yaml
+          export PUBSPEC=/tmp/pubspec.yaml
+          scripts/bump_version.sh patch && grep -qx 'version: 1.4.3+18' /tmp/pubspec.yaml
+          scripts/bump_version.sh minor && grep -qx 'version: 1.5.0+19' /tmp/pubspec.yaml
+          scripts/bump_version.sh major && grep -qx 'version: 2.0.0+20' /tmp/pubspec.yaml
+          scripts/bump_version.sh build && grep -qx 'version: 2.0.0+21' /tmp/pubspec.yaml
+          scripts/bump_version.sh set 3.1.0 && grep -qx 'version: 3.1.0+22' /tmp/pubspec.yaml
+          ! scripts/bump_version.sh set nonsense

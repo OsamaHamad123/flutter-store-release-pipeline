@@ -1,0 +1,6 @@
+# Placeholders only. Keep PACKAGE_NAME equal to applicationId in
+# android/app/build.gradle.kts.
+package_name(ENV.fetch("PACKAGE_NAME", "com.example.app"))
+
+# Written by codemagic.yaml from the GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret.
+json_key_file(ENV.fetch("PLAY_JSON_KEY_PATH", "/tmp/play_service_account.json"))

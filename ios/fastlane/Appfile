@@ -1,0 +1,6 @@
+# Placeholders only. Set BUNDLE_ID in codemagic.yaml (or your shell) and keep it
+# equal to PRODUCT_BUNDLE_IDENTIFIER in ios/Runner.xcodeproj.
+app_identifier(ENV.fetch("BUNDLE_ID", "com.example.app"))
+
+# Only needed if your Apple ID belongs to more than one team.
+# team_id(ENV["APPLE_TEAM_ID"])

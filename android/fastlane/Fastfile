@@ -1,0 +1,77 @@
+# Android lanes used by codemagic.yaml (android-release).
+#
+#   bundle exec fastlane android next_build_number      # writes android/next_build_number.txt
+#   bundle exec fastlane android upload_play track:internal
+#
+# Auth is a Google Cloud service account with access to the app in Play
+# Console. codemagic.yaml writes it to /tmp/play_service_account.json.
+
+default_platform(:android)
+
+REPO_ROOT = File.expand_path("../..", __dir__)
+RELEASE_NOTES = File.join(REPO_ROOT, "release_notes", "en-US.txt")
+AAB_PATH = File.join(REPO_ROOT, "build", "app", "outputs", "bundle", "release", "app-release.aab")
+METADATA_PATH = File.join(__dir__, "metadata", "android")
+TRACKS = %w[production beta alpha internal].freeze
+
+platform :android do
+  desc "Highest versionCode across every Play track + 1, saved to a file"
+  lane :next_build_number do
+    pubspec_floor = ENV["PUBSPEC_BUILD_NUMBER"].to_i
+    highest = 0
+
+    TRACKS.each do |track|
+      begin
+        codes = google_play_track_version_codes(track: track)
+        track_max = (codes || []).map(&:to_i).max || 0
+        UI.message("#{track}: highest versionCode #{track_max}")
+        highest = [highest, track_max].max
+      rescue => e
+        # An empty track raises inside fastlane; that is normal for a new app.
+        UI.message("#{track}: no releases (#{e.message.lines.first&.strip})")
+      end
+    end
+
+    next_build = [highest + 1, pubspec_floor].max
+    UI.success("Next Android versionCode: #{next_build} (highest on Play #{highest}, pubspec floor #{pubspec_floor})")
+    File.write(File.join(REPO_ROOT, "android", "next_build_number.txt"), next_build.to_s)
+  end
+
+  desc "Upload the AAB to a Play track with release notes"
+  lane :upload_play do |options|
+    track = (options[:track] || "internal").to_s
+    UI.user_error!("Unknown track '#{track}'. Use one of: #{TRACKS.join(', ')}") unless TRACKS.include?(track)
+    UI.user_error!("No AAB at #{AAB_PATH}. Did `flutter build appbundle` run?") unless File.exist?(AAB_PATH)
+
+    # Testing tracks go live for testers at once. Production is uploaded as a
+    # draft: a person reviews it and presses "Start rollout" in Play Console.
+    # An app that has never been published is a "draft app" and Play accepts
+    # only draft releases for it: set PLAY_RELEASE_STATUS=draft until then.
+    release_status = ENV["PLAY_RELEASE_STATUS"].to_s.strip
+    release_status = (track == "production" ? "draft" : "completed") if release_status.empty?
+
+    version_code = File.read(File.join(REPO_ROOT, "android", "next_build_number.txt")).strip
+
+    # Play reads release notes from metadata/<locale>/changelogs/<versionCode>.txt.
+    # Max 500 characters per language.
+    if File.exist?(RELEASE_NOTES)
+      notes = File.read(RELEASE_NOTES).strip
+      UI.user_error!("release_notes/en-US.txt is over Play's 500 character limit.") if notes.length > 500
+      dir = File.join(METADATA_PATH, "en-US", "changelogs")
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, "#{version_code}.txt"), notes)
+    end
+
+    upload_to_play_store(
+      track: track,
+      aab: AAB_PATH,
+      metadata_path: METADATA_PATH,
+      release_status: release_status,
+      skip_upload_apk: true,
+      skip_upload_metadata: true,
+      skip_upload_images: true,
+      skip_upload_screenshots: true,
+      skip_upload_changelogs: !File.exist?(RELEASE_NOTES)
+    )
+  end
+end

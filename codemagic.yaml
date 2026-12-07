@@ -1,0 +1,232 @@
+# Codemagic release pipeline for a Flutter app: App Store Connect + Google Play.
+#
+# | Workflow         | Trigger | Output                                                |
+# |------------------|---------|-------------------------------------------------------|
+# | ios-release      | manual  | Signed IPA uploaded to TestFlight                     |
+# | android-release  | manual  | Signed AAB uploaded to a Google Play track (internal) |
+# | ios-sanity       | manual  | Unsigned iOS build: catches Dart/CocoaPods errors     |
+#
+# No secret value lives in this file: only the NAMES of Codemagic environment
+# groups and variables. The values are stored encrypted in Codemagic
+# (Team settings > Global variables and secrets). See README.md > Setup.
+#
+# Environment groups this file expects:
+#
+# | Group            | Variables                                                      |
+# |------------------|----------------------------------------------------------------|
+# | app_store        | APP_STORE_CONNECT_ISSUER_ID, APP_STORE_CONNECT_KEY_IDENTIFIER, |
+# |                  | APP_STORE_CONNECT_PRIVATE_KEY (.p8 file contents),             |
+# |                  | CERTIFICATE_PRIVATE_KEY (RSA key for the distribution cert)    |
+# | android_signing  | KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD    |
+# | google_play      | GOOGLE_PLAY_SERVICE_ACCOUNT_JSON                               |
+#
+# Every release is started by hand. A push never ships anything to a store:
+# shipping is a decision somebody makes on purpose.
+
+definitions:
+  # Pin the toolchain. `flutter: stable` and `xcode: latest` let the CI pick a
+  # new version under you, and an archive that was green yesterday breaks with
+  # nothing changed in the repo. Upgrade here and on your laptop together.
+  flutter_version: &flutter_version "3.47.2"
+  xcode_version: &xcode_version "26.4"
+
+  cache: &cache
+    cache_paths:
+      - $HOME/.pub-cache
+      - $HOME/.gradle/caches
+
+  scripts:
+    - &pub_get
+      name: Get Flutter packages
+      script: flutter pub get
+
+    - &analyze_and_test
+      name: Analyze and test (a red build never reaches a store)
+      script: |
+        flutter analyze
+        flutter test
+
+    - &read_pubspec_version
+      name: Read version from pubspec.yaml
+      script: |
+        # pubspec.yaml is the single source of truth for the version NAME
+        # (1.4.0). The build NUMBER is taken from the store in a later step,
+        # because the store rejects any number it has already seen, and it
+        # does so only after the whole build and upload have run.
+        VERSION_LINE=$(grep -E '^version:' pubspec.yaml | head -1 | sed 's/version: *//')
+        VERSION_NAME=$(echo "$VERSION_LINE" | cut -d'+' -f1)
+        PUBSPEC_BUILD_NUMBER=$(echo "$VERSION_LINE" | cut -s -d'+' -f2)
+        if [ -z "$VERSION_NAME" ]; then
+          echo "ERROR: could not read 'version:' from pubspec.yaml" >&2
+          exit 1
+        fi
+        echo "pubspec: $VERSION_NAME (+${PUBSPEC_BUILD_NUMBER:-none})"
+        echo "VERSION_NAME=$VERSION_NAME" >> "$CM_ENV"
+        echo "PUBSPEC_BUILD_NUMBER=${PUBSPEC_BUILD_NUMBER:-1}" >> "$CM_ENV"
+
+workflows:
+  # ─────────────────────────────────────────────────────────────────────────
+  # iOS: build, sign and upload to TestFlight
+  # ─────────────────────────────────────────────────────────────────────────
+  ios-release:
+    name: iOS release (App Store Connect / TestFlight)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      flutter: *flutter_version
+      xcode: *xcode_version
+      cocoapods: default
+      groups:
+        - app_store
+      vars:
+        # Must match PRODUCT_BUNDLE_IDENTIFIER in ios/Runner.xcodeproj
+        # and ios/fastlane/Appfile.
+        BUNDLE_ID: "com.example.app"
+    cache: *cache
+    triggering:
+      events: []
+    scripts:
+      - *pub_get
+      - *analyze_and_test
+      - *read_pubspec_version
+
+      - name: Next build number from App Store Connect
+        script: |
+          # Runs before any certificate is touched. It needs only the API key,
+          # and the problems it catches (an expired agreement, a wrong bundle
+          # ID, a revoked key) would sink the release however far it got.
+          cd ios
+          bundle install
+          bundle exec fastlane ios next_build_number
+          cd ..
+          BUILD_NUMBER_IOS=$(cat ios/next_build_number.txt)
+          echo "Building iOS $VERSION_NAME ($BUILD_NUMBER_IOS)"
+          echo "BUILD_NUMBER_IOS=$BUILD_NUMBER_IOS" >> "$CM_ENV"
+
+      - name: Code signing (certificate + provisioning profile)
+        script: |
+          # The App Store Connect API key fetches (or creates) the App Store
+          # provisioning profile and the distribution certificate. No .p12 or
+          # .mobileprovision is ever committed or passed around by hand.
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" \
+            --type IOS_APP_STORE \
+            --certificate-key=@env:CERTIFICATE_PRIVATE_KEY \
+            --create
+          keychain add-certificates
+          # Writes the profiles into the Xcode project and creates
+          # /Users/builder/export_options.plist for the build below.
+          xcode-project use-profiles
+
+      - name: Build IPA
+        script: |
+          cd ios && pod install --repo-update && cd ..
+          flutter build ipa --release \
+            --build-name="$VERSION_NAME" \
+            --build-number="$BUILD_NUMBER_IOS" \
+            --export-options-plist=/Users/builder/export_options.plist
+
+      - name: Upload to TestFlight
+        script: |
+          cd ios
+          bundle exec fastlane ios upload_testflight
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - build/ios/archive/Runner.xcarchive/dSYMs/**
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Android: build, sign and upload to Google Play
+  # ─────────────────────────────────────────────────────────────────────────
+  android-release:
+    name: Android release (Google Play)
+    instance_type: linux_x2
+    max_build_duration: 45
+    environment:
+      flutter: *flutter_version
+      java: 17
+      groups:
+        - android_signing
+        - google_play
+      vars:
+        # Must match applicationId in android/app/build.gradle.kts
+        # and android/fastlane/Appfile.
+        PACKAGE_NAME: "com.example.app"
+        # internal | alpha | beta | production. Start on internal and promote
+        # in Play Console after testing.
+        PLAY_TRACK: internal
+    cache: *cache
+    triggering:
+      events: []
+    scripts:
+      - *pub_get
+      - *analyze_and_test
+      - *read_pubspec_version
+
+      - name: Restore upload keystore
+        script: |
+          # The keystore is stored base64-encoded in the android_signing group:
+          #   base64 -w0 upload-keystore.jks   (macOS: base64 -i upload-keystore.jks)
+          # Print a fingerprint, never a slice of the secret: Codemagic masks
+          # only the full value, so a prefix would leak into the build log.
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: KEYSTORE_BASE64 is not set in the android_signing group." >&2
+            exit 1
+          fi
+          KEYSTORE_PATH="$CM_BUILD_DIR/android/upload-keystore.jks"
+          echo -n "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH"
+          echo "Keystore restored (sha256 $(sha256sum "$KEYSTORE_PATH" | cut -c1-12)...)"
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" "$KEYSTORE_PATH" \
+            > android/key.properties
+
+      - name: Next build number from Google Play
+        script: |
+          # Highest versionCode across ALL tracks + 1. Reading only the target
+          # track lets a number already used on another track slip through.
+          echo "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" > /tmp/play_service_account.json
+          cd android
+          bundle install
+          bundle exec fastlane android next_build_number
+          cd ..
+          BUILD_NUMBER_ANDROID=$(cat android/next_build_number.txt)
+          echo "Building Android $VERSION_NAME ($BUILD_NUMBER_ANDROID)"
+          echo "BUILD_NUMBER_ANDROID=$BUILD_NUMBER_ANDROID" >> "$CM_ENV"
+
+      - name: Build AAB
+        script: |
+          flutter build appbundle --release \
+            --build-name="$VERSION_NAME" \
+            --build-number="$BUILD_NUMBER_ANDROID"
+
+      - name: Upload to Google Play
+        script: |
+          cd android
+          bundle exec fastlane android upload_play track:"$PLAY_TRACK"
+    artifacts:
+      - build/app/outputs/bundle/release/*.aab
+      - build/app/outputs/mapping/release/mapping.txt
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # iOS sanity: no signing, no upload. Cheap and fast; run it first when the
+  # iOS side has changed (new plugin, Podfile, Xcode bump).
+  # ─────────────────────────────────────────────────────────────────────────
+  ios-sanity:
+    name: iOS sanity check (no signing, no upload)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: *flutter_version
+      xcode: *xcode_version
+      cocoapods: default
+    cache: *cache
+    triggering:
+      events: []
+    scripts:
+      - *pub_get
+      - name: Build iOS without code signing
+        script: |
+          cd ios && pod install --repo-update && cd ..
+          flutter build ios --release --no-codesign
+    artifacts:
+      - ios/Podfile.lock
